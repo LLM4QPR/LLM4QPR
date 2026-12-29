@@ -7,13 +7,13 @@
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 for wl in imdb stats tpch tpcds; do
   if [ ! -d "$wl/duckdb" ]; then
-    echo "$wl/duckdb not found: extract queryPlans_duckdb.zip here first"
+    echo "$wl/duckdb not found: extract queryPlans_duckdb.zip in the repository root first"
     exit 1
   fi
   for f in col_min_max.csv histogram_string.csv long_df_samples.npy; do
     if [ ! -e "$wl/duckdb/$f" ]; then   # missing, or a broken link
       if [ ! -e "$wl/postgres/$f" ]; then
-        echo "$wl/postgres/$f not found: extract queryPlans.zip here first"
+        echo "$wl/postgres/$f not found: extract queryPlans.zip in the repository root first"
         exit 1
       fi
       ln -sfn "../postgres/$f" "$wl/duckdb/$f" || exit 1

@@ -10,7 +10,7 @@ All results in the paper were produced on Ubuntu 22.04 with CUDA-enabled NVIDIA 
 All experiments (baseline comparison, model size comparison, training ratio analysis) use four datasets: **TPC-H**, **TPC-DS**, **IMDB**, and **STATS**. They run on **PostgreSQL**'s query plans and, optionally, on **DuckDB**'s.
 
 ### Required Data Files
-- **`queryPlans/`** (~1.69 GB) - PostgreSQL query plans of TPC-H, TPC-DS, IMDB, and STATS
+- **`queryPlans/<dataset>/postgres/`** (~1.69 GB) - PostgreSQL query plans of TPC-H, TPC-DS, IMDB, and STATS
 - **`queryPlans/<dataset>/duckdb/`** (~0.93 GB) - DuckDB query plans of the same datasets (needed only for the DuckDB experiments)
 
 **Download**: See [queryPlans/README.md](queryPlans/README.md) for download instructions.
