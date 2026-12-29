@@ -545,3 +545,452 @@ def flattenConds(rep):
                 dfss(r)
     dfss(rep)
     return ress
+
+###############################################################################
+# DuckDB plans
+#
+# A DuckDB plan is DuckDB 1.4.4's JSON query profile (PRAGMA enable_profiling = 'json'): a query-level wrapper
+# (latency, rows_returned, query_name, ...; no operator_name) with one child, the operator tree. Every TreeNode field
+# below comes from the operator fields plain EXPLAIN prints: operator_name, extra_info (Estimated Cardinality, Table,
+# Type, Projections, Filters, Expression, Conditions, Join Type) and children, with the profile's values (a scan's Type
+# is 'Index Scan' when DuckDB chose an index scan at run time; plain EXPLAIN prints 'Sequential Scan' for every scan).
+# Never read: the execution-measured fields (latency,
+# rows_returned, operator_timing, operator_cardinality, operator_rows_scanned, cpu_time, result_set_size, cumulative_*,
+# total_bytes_*, blocked_thread_time, system_peak_*) and query_name (the SQL). A table scan's node type follows its
+# extra_info 'Type' (Sequential Scan -> Seq Scan, Index Scan -> Index Scan).
+# The labels are read from the raw profile by dataset_utils.get_costs (db='duckdb'). DuckDB prints no cost estimate
+# and no row width, so cost_est, startup_cost and width are 0; card and cost (execution values in PostgreSQL's
+# TreeNodes) are 0.
+#
+# Conditions are turned into the forms formatConds gives for PostgreSQL: filters [table.column, op, value] (value:
+# float for a number, epoch seconds for a DATE / TIMESTAMP literal, else the quoted text) and joins 'a = b' (sorted,
+# ' = '-joined, whatever the operator).
+#
+# Column names. A scan's own Filters name columns of its table. A FILTER's Expression and a join's Conditions print
+# each column under its expression's name, and for a join key that can be the name of another column of the key's
+# equivalence class (classes of three or more columns): 'Id = Id' for p.OwnerUserId = u.Id, and the range FILTERs
+# DuckDB derives from the join's statistics over its inputs carry the same name ('(Id <= 55706)' over the posts scan
+# is a range on OwnerUserId). What the plan shows of this is a join condition that prints one name N on both sides
+# for columns of different scans: at that join and below it N stays bare (the plan does not say which column it is;
+# _duck_trace_names). Otherwise a name outside a scan's own Filters gets the table of the one scan below the node that
+# projects it (or of the one table below when its scans print empty Projections, as some TPC-DS scans do), else stays
+# bare: 'movie_id' printed over the title scan is no column of title.
+###############################################################################
+
+DUCKDB_TO_PG_NODE_TYPE = {
+    'SEQ_SCAN': 'Seq Scan',
+    'INDEX_SCAN': 'Index Scan',
+    'HASH_JOIN': 'Hash Join',
+    'NESTED_LOOP_JOIN': 'Nested Loop',
+    'MERGE_JOIN': 'Merge Join',
+    'FILTER': 'Filter',
+    'PROJECTION': 'Projection',
+    'HASH_GROUP_BY': 'HashAggregate',
+    'PERFECT_HASH_GROUP_BY': 'HashAggregate',
+    'ORDER_BY': 'Sort',
+    'UNGROUPED_AGGREGATE': 'Aggregate',
+    'TOP_N': 'Limit',
+    'CROSS_PRODUCT': 'Nested Loop',
+    'PIECEWISE_MERGE_JOIN': 'Merge Join',
+    'BLOCKWISE_NL_JOIN': 'Nested Loop',
+}   # the PostgreSQL names Bao's operator one-hot and E2E-Cost's join branch know; any other operator keeps its name
+DUCKDB_SCAN_TYPE = {'Sequential Scan': 'Seq Scan', 'Index Scan': 'Index Scan'}   # a table scan's extra_info 'Type'
+# Estimated Cardinality 18446744073709551615 (idx_t max, 2^64 - 1) is DuckDB's value for an estimate it does not have.
+# It is read as no estimate, 0, like an operator that prints none; as a number (1.8e19 rows) it would set the top of
+# the estimate scaling of every plan.
+DUCKDB_NO_ESTIMATE = 2.0 ** 63
+_DUCK_NUMBER = re.compile(r'^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$')   # a numeric constant: 0.08, 100.00, -5, 1e-05
+
+_DUCK_IDENT = re.compile(r'^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*)?$')   # a column name (never with a space)
+_DUCK_REF = re.compile(r'^#\d+$')          # '#0': a column of the other input (DELIM / mark joins), like PostgreSQL's $1
+_DUCK_SUBQUERY = 'SUBQUERY'                # the printed result of a subquery, like PostgreSQL's $1 (InitPlan output)
+_DUCK_CONST_WORDS = {'NULL', 'TRUE', 'FALSE'}
+_DUCK_TYPE = r'[A-Z][A-Z0-9_]*(?: [A-Z][A-Z0-9_]*)*(?:\(\d+(?:,\s*\d+)?\))?'
+_DUCK_CAST = re.compile(r'^CAST\((.*) AS ' + _DUCK_TYPE + r'\)$', re.S)
+_DUCK_TYPED = re.compile(r"^'((?:[^']|'')*)'::(" + _DUCK_TYPE + r')$', re.S)
+_DUCK_QUOTED = re.compile(r"^'((?:[^']|'')*)'$", re.S)
+_DUCK_CMP = ('<=', '>=', '!=', '<>', '=', '<', '>')
+_DUCK_FLIP = {'<': '>', '>': '<', '<=': '>=', '>=': '<=', '=': '=', '!=': '!=', '<>': '<>'}
+_DUCK_NUMERIC_TYPES = ('INTEGER', 'BIGINT', 'SMALLINT', 'TINYINT', 'HUGEINT', 'UBIGINT', 'UINTEGER', 'DOUBLE', 'FLOAT',
+                       'REAL', 'DECIMAL', 'NUMERIC')
+
+
+def duckdb_node_type(node):
+    """PostgreSQL-style node type of a DuckDB operator (DuckDB 1.4.4 prints 'SEQ_SCAN ' with a trailing blank). A table
+    scan takes its type from extra_info 'Type': 'Index Scan' -> Index Scan, 'Sequential Scan' -> Seq Scan; without
+    either value it keeps the operator_name's type."""
+    name = str(node.get('operator_name', 'Unknown')).strip()
+    node_type = DUCKDB_TO_PG_NODE_TYPE.get(name, name)
+    if node_type in ('Seq Scan', 'Index Scan'):
+        node_type = DUCKDB_SCAN_TYPE.get((node.get('extra_info') or {}).get('Type'), node_type)
+    return node_type
+
+
+def _duck_top(s):
+    """(index, depth) of every character of s outside quotes ('...' with '' escapes, "...") with its parenthesis depth
+    before it; quote and parenthesis characters themselves are not yielded."""
+    depth, q = 0, None
+    for i, ch in enumerate(s):
+        if q:
+            if ch == q:
+                q = None
+        elif ch in ("'", '"'):
+            q = ch
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+        else:
+            yield i, depth
+
+
+def _duck_close(s, start):
+    """Index of the parenthesis closing the one at s[start] (quote-aware), or -1."""
+    depth, q = 0, None
+    for i in range(start, len(s)):
+        ch = s[i]
+        if q:
+            if ch == q:
+                q = None
+        elif ch in ("'", '"'):
+            q = ch
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _duck_strip(s):
+    """s without blanks and without parentheses that enclose all of it."""
+    s = s.strip()
+    while s.startswith('(') and s.endswith(')') and _duck_close(s, 0) == len(s) - 1:
+        s = s[1:-1].strip()
+    return s
+
+
+def _duck_find(s, words):
+    """First (index, word) of s where one of `words` starts outside quotes at depth 0, or (None, None)."""
+    for i, depth in _duck_top(s):
+        if depth == 0:
+            for w in words:
+                if s.startswith(w, i):
+                    return i, w
+    return None, None
+
+
+def _duck_split(s):
+    """s split at depth-0 ' AND ' / ' OR ' outside quotes; the AND of 'x BETWEEN a AND b' is not a split point."""
+    parts, start, between = [], 0, False
+    skip_to = -1
+    for i, depth in _duck_top(s):
+        if i < skip_to or depth != 0 or s[i] != ' ':
+            continue
+        if s.startswith(' BETWEEN ', i):
+            between = True
+        elif s.startswith(' AND ', i):
+            if between:
+                between = False
+            else:
+                parts.append(s[start:i])
+                start = skip_to = i + 5
+        elif s.startswith(' OR ', i):
+            parts.append(s[start:i])
+            start = skip_to = i + 4
+    parts.append(s[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
+def duckdb_atoms(text, out=None):
+    """The predicates of a DuckDB condition text: split at top-level AND / OR (both branches kept, as PostgreSQL's
+    flattenConds keeps them), recursing through enclosing parentheses. A leading 'optional: ' (a filter DuckDB's
+    optimizer pushed into the scan at plan time) is dropped and its predicate parsed."""
+    out = [] if out is None else out
+    s = _duck_strip(text)
+    if s.startswith('optional: '):
+        return duckdb_atoms(s[len('optional: '):], out)
+    parts = _duck_split(s)
+    if len(parts) > 1:
+        for p in parts:
+            duckdb_atoms(p, out)
+    elif s:
+        out.append(s)
+    return out
+
+
+def _duck_uncast(x):
+    """CAST(x AS T) -> x (repeatedly), without enclosing parentheses."""
+    x = _duck_strip(x)
+    while True:
+        m = _DUCK_CAST.match(x)
+        if not m or _duck_close(x, 4) != len(x) - 1:
+            return x
+        x = _duck_strip(m.group(1))
+
+
+def _duck_is_col(x):
+    """A column-like operand: a column name, '#N' or SUBQUERY (never qualified, see _duck_qualify)."""
+    return (_DUCK_IDENT.match(x) is not None and x.upper() not in _DUCK_CONST_WORDS) or _DUCK_REF.match(x) is not None
+
+
+def _duck_epoch(v, fmts):
+    for f in fmts:
+        try:
+            return datetime.strptime(v, f).timestamp()
+        except ValueError:
+            pass
+    return None
+
+
+def duckdb_literal(x):
+    """A DuckDB constant as formatConds gives PostgreSQL's: a number -> float; 'd'::DATE / 'ts'::TIMESTAMP -> epoch
+    seconds (datetime.strptime(...).timestamp(), as formatConds); a quoted string -> its text between the quotes (int if
+    it is all digits, as formatConds' isnumeric branch); NULL / TRUE / FALSE -> the word; otherwise None."""
+    x = _duck_uncast(x)
+    if _DUCK_NUMBER.match(x):
+        return float(x)
+    if x.upper() in _DUCK_CONST_WORDS:
+        return x
+    m = _DUCK_TYPED.match(x)
+    if m:
+        v, t = m.group(1), m.group(2)
+        if t == 'DATE':
+            e = _duck_epoch(v, ('%Y-%m-%d',))
+            return v if e is None else e
+        if t.startswith('TIMESTAMP'):
+            e = _duck_epoch(v, ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d'))
+            return v if e is None else e
+        if v.isnumeric():
+            return int(v)
+        if t.split('(')[0] in _DUCK_NUMERIC_TYPES and _DUCK_NUMBER.match(v):
+            return float(v)
+        return v
+    m = _DUCK_QUOTED.match(x)
+    if m:
+        v = m.group(1)
+        return int(v) if v.isnumeric() else v
+    return None
+
+
+def duckdb_parse_atom(a):
+    """One predicate -> [('f', column, op, value)] filters and [('j', left, right)] joins, as PostgreSQL's formatConds
+    gives them for the same predicate; [] for what its parser drops too: LIKE (~~, !~~), contains / prefix / suffix and
+    other function or arithmetic expressions, IS [NOT] NULL, NOT (...), IN (...) without an operand, Dynamic Filter
+    (a placeholder without a value). 'x BETWEEN a AND b' -> x >= a, x <= b; 'x IN (...)' -> x = '(...)' (PostgreSQL's
+    '= ANY(...)' gives a '=' filter with a non-numeric value too); 'literal op x' is flipped; two column-like operands
+    (also with IS NOT DISTINCT FROM, read as =) are a join."""
+    a = a.strip()
+    if a.startswith('optional: '):
+        a = a[len('optional: '):].strip()
+    if not a or a.startswith('NOT ') or a.startswith('NOT(') or a.startswith('Dynamic Filter') or a.startswith('IN ('):
+        return []
+    if re.search(r'\sIS (NOT )?NULL$', a):
+        return []
+    if _duck_find(a, ('~~', 'SIMILAR TO', ' GLOB '))[0] is not None:
+        return []
+    a = a.replace(' IS NOT DISTINCT FROM ', ' = ').replace(' IS DISTINCT FROM ', ' != ')
+    i, _ = _duck_find(a, (' BETWEEN ',))
+    if i is not None:
+        rest = a[i + len(' BETWEEN '):]
+        j, _ = _duck_find(rest, (' AND ',))
+        col = _duck_uncast(a[:i])
+        if j is None or not _DUCK_IDENT.match(col) or col.upper() in _DUCK_CONST_WORDS:
+            return []
+        lo, hi = duckdb_literal(rest[:j]), duckdb_literal(rest[j + len(' AND '):])
+        if lo is None or hi is None:
+            return []
+        return [('f', col, '>=', lo), ('f', col, '<=', hi)]
+    i, _ = _duck_find(a, (' IN (',))
+    if i is not None:
+        col, lst = _duck_uncast(a[:i]), a[i + len(' IN '):]
+        if _DUCK_IDENT.match(col) and col.upper() not in _DUCK_CONST_WORDS and _duck_close(lst, 0) == len(lst) - 1:
+            return [('f', col, '=', lst)]
+        return []
+    i, op = _duck_find(a, _DUCK_CMP)
+    if i is None:
+        return []
+    lhs, rhs = _duck_uncast(a[:i]), _duck_uncast(a[i + len(op):])
+    lv, rv = duckdb_literal(lhs), duckdb_literal(rhs)
+    if _duck_is_col(lhs) and rv is not None:
+        return [('f', lhs, op, rv)]
+    if _duck_is_col(rhs) and lv is not None:
+        return [('f', rhs, _DUCK_FLIP[op], lv)]
+    if _duck_is_col(lhs) and _duck_is_col(rhs):
+        return [('j', lhs, rhs)]
+    return []
+
+
+def _duck_scans(node):
+    """(table, lower-case projected columns) of every table scan in node's subtree, node included."""
+    out, stack = [], [node]
+    while stack:
+        n = stack.pop()
+        ei = n.get('extra_info') or {}
+        t = ei.get('Table')
+        if isinstance(t, str) and t:
+            pr = ei.get('Projections', [])
+            pr = pr if isinstance(pr, list) else [pr]
+            out.append((t.lower(), {str(p).strip().lower() for p in pr}))
+        stack.extend(n.get('children') or [])
+    return out
+
+
+def _duck_trace_names(node):
+    """Lower-case names N that a join operator's Conditions print on both sides of a two-column condition ('Id = Id')
+    for columns of different scans: N is projected by a scan of each input, and not by one and the same single table
+    (a self-join's 'l_orderkey = l_orderkey'). Such a condition shows that one of its sides may be another column of
+    the equivalence class printed as N (see the block comment above). Empty for every other operator."""
+    ei = node.get('extra_info') or {}
+    v = ei.get('Conditions')
+    kids = node.get('children') or []
+    if v is None or len(kids) < 2:
+        return frozenset()
+    out, sides = set(), None
+    for item in (v if isinstance(v, list) else [v]):
+        for atom in duckdb_atoms(str(item)):
+            for r in duckdb_parse_atom(atom):
+                if (r[0] != 'j' or r[1].lower() != r[2].lower() or '.' in r[1] or not _DUCK_IDENT.match(r[1])
+                        or r[1] == _DUCK_SUBQUERY):
+                    continue
+                if sides is None:
+                    sides = (_duck_scans(kids[0]), _duck_scans(kids[1]))
+                name = r[1].lower()
+                left = {t for t, cols in sides[0] if name in cols}
+                right = {t for t, cols in sides[1] if name in cols}
+                if left and right and not (len(left) == 1 and left == right):
+                    out.add(name)
+    return frozenset(out)
+
+
+def _duck_qualify(col, own_table, scans, trace=frozenset()):
+    """table.column for a filter column: a scan's own table; elsewhere, unless the column's name is in `trace`
+    (_duck_trace_names of the node and its ancestors), the one scan below the node that projects the column (a FILTER
+    sits on one scan), or, when no scan below projects it, the one table below if its scans print no Projections
+    (DuckDB prints them empty for some TPC scans: their columns are not known); else the bare name. '#N' and SUBQUERY
+    are not columns of a table and stay bare."""
+    if '.' in col or not _DUCK_IDENT.match(col) or col == _DUCK_SUBQUERY:
+        return col
+    if own_table:
+        return f"{own_table}.{col}"
+    if col.lower() in trace:
+        return col
+    hit = {t for t, cols in scans if col.lower() in cols}
+    if len(hit) == 1:
+        return f"{next(iter(hit))}.{col}"
+    if not hit and len({t for t, _ in scans}) == 1 and all(not (cols - {''}) for _, cols in scans):
+        return f"{scans[0][0]}.{col}"
+    return col
+
+
+def _duck_qualify_side(col, side_scans, trace=frozenset()):
+    """table.column for one side of a join condition: the one scanned table of that join input that projects the
+    column; else the bare name (two tables of the input project it, or none: an aggregate's or a projection's output),
+    and always the bare name when its name is in `trace` (_duck_trace_names of this join and its ancestors: the side
+    may be another column of the key's equivalence class printed under that name)."""
+    if '.' in col or not _DUCK_IDENT.match(col) or col == _DUCK_SUBQUERY or col.lower() in trace:
+        return col
+    hit = {t for t, cols in side_scans if col.lower() in cols}
+    return f"{next(iter(hit))}.{col}" if len(hit) == 1 else col
+
+
+def get_conditions_duckdb(node, trace=None):
+    """{'join': first join or 'NA' (PostgreSQL's joins[0]), 'filters': [[table.column, op, value], ...]} of one DuckDB
+    operator, from extra_info 'Filters' (scans), 'Expression' (FILTER) and 'Conditions' (joins), read in this fixed
+    order; each is a string or a list of strings. `trace`: the names _duck_trace_names gives for the node and its
+    ancestors (traversePlanDuckDB passes them; None: the node's own), which stay bare outside a scan's own Filters.
+
+    Join keys are table-qualified: DuckDB prints 'id = movie_id'. In a join operator's Conditions the left operand belongs to its first input
+    (children[0]) and the right one to its second (children[1]); each side gets the table of the one scan of that input
+    that projects the column, else stays bare, and a traced name stays bare ('Id = Id' for p.OwnerUserId = u.Id; see
+    _duck_qualify_side). Elsewhere (a FILTER's or a scan's two-column comparison) both sides are qualified as filter
+    columns are (_duck_qualify)."""
+    if trace is None:
+        trace = _duck_trace_names(node)
+    ei = node.get('extra_info') or {}
+    table = ei.get('Table')
+    own = table.lower() if isinstance(table, str) and table else None
+    kids = node.get('children') or []
+    scans, sides = None, None
+    filters, joins = [], []
+    for key in ('Filters', 'Expression', 'Conditions'):
+        v = ei.get(key)
+        if v is None:
+            continue
+        for item in (v if isinstance(v, list) else [v]):
+            for atom in duckdb_atoms(str(item)):
+                for r in duckdb_parse_atom(atom):
+                    if r[0] == 'j' and key == 'Conditions' and len(kids) >= 2:
+                        if sides is None:
+                            sides = (_duck_scans(kids[0]), _duck_scans(kids[1]))
+                        joins.append(' = '.join(sorted([_duck_qualify_side(r[1], sides[0], trace),
+                                                         _duck_qualify_side(r[2], sides[1], trace)])))
+                        continue
+                    if scans is None and own is None:
+                        scans = _duck_scans(node)
+                    if r[0] == 'f':
+                        filters.append([_duck_qualify(r[1], own, scans, trace), r[2], r[3]])
+                    else:
+                        joins.append(' = '.join(sorted([_duck_qualify(r[1], own, scans, trace),
+                                                         _duck_qualify(r[2], own, scans, trace)])))
+    return {'join': joins[0] if joins else 'NA', 'filters': filters}
+
+
+def extractNodeDuckDB(node, trace=None):
+    """TreeNode fields of one DuckDB operator (see the block comment above for what is and is not read); `trace` as
+    for get_conditions_duckdb."""
+    ei = node.get('extra_info') or {}
+    node_type = duckdb_node_type(node)
+    try:
+        card_est = float(ei.get('Estimated Cardinality', 0))
+    except (TypeError, ValueError):
+        card_est = 0.0
+    if not card_est < DUCKDB_NO_ESTIMATE:      # idx_t max (no estimate), also inf / nan
+        card_est = 0.0
+    table = ei.get('Table')
+    # lower case, as PostgreSQL folds names and long_df_samples.npy is keyed (STATS' col_min_max.csv and
+    # histogram_string.csv spell postHistory / postLinks, so filters on those two tables miss them)
+    table = table.lower() if isinstance(table, str) and table else None
+    conds = get_conditions_duckdb(node, trace)
+    d = {
+        'nodeType': node_type,
+        'nodeParallel': node_type + '_False',
+        'card_est': card_est,
+        'cost_est': 0,
+        'startup_cost': 0,
+        'width': 0,
+        'card': 0,
+        'cost': 0,
+        'table': table,
+        'alias': table,
+        'filters': conds['filters'],
+        'join': conds['join'],
+    }
+    jt = ei.get('Join Type')
+    if isinstance(jt, str):
+        d['join_type'] = jt.lower()
+    return d
+
+
+def traversePlanDuckDB(root, level=0):
+    """TreeNode tree of one DuckDB profile. The query-level wrapper (no operator_name) must have exactly one child, the
+    plan's root operator. The JSON is not modified."""
+    if 'operator_name' not in root:
+        children = root.get('children') or []
+        if len(children) != 1:
+            raise ValueError(f"DuckDB profile wrapper with {len(children)} children (expected the root operator only)")
+        root = children[0]
+    return _duck_tree(root, level, frozenset())
+
+
+def _duck_tree(op, level, trace):
+    """TreeNode of operator `op` and its subtree; `trace`: the _duck_trace_names of the ancestors of `op`."""
+    trace = trace | _duck_trace_names(op)
+    root_node = TreeNode(extractNodeDuckDB(op, trace))
+    root_node.level = level
+    for child in op.get('children') or []:
+        node = _duck_tree(child, level + 1, trace)
+        node.parent = root_node
+        root_node.children.append(node)
+    return root_node

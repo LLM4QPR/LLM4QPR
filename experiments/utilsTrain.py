@@ -25,7 +25,7 @@ from algorithms.aimeetsai import *
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--db', type=str, choices=['mysql', 'postgres'], required=True, help='Target database type')
+    parser.add_argument('--db', type=str, choices=['mysql', 'postgres', 'duckdb'], required=True, help='Target database type')
     parser.add_argument("--workload", type=str)
     parser.add_argument("--algo", type=str)
     parser.add_argument("--dat_path", type=str)
@@ -68,6 +68,12 @@ def parse_args():
     parser.add_argument("--embeddings_exist", action="store_true", default=False)
     parser.add_argument('--seed', type=int, default=42, help='Random seed for reproducibility')
     
+    # pooling of the LLM's token states into one plan vector
+    parser.add_argument("--pooling", type=str, choices=['auto', 'cls', 'mean', 'last'], default='auto',
+                        help="auto (default): [CLS] for BERT, the last token for the Qwen models (Qwen3-Embedding, "
+                             "Qwen3), the mean of the tokens for the other models (SentenceBert, ModernBERT, Gemma, "
+                             "Llama, GPT-OSS). cls / mean / last use that pooling for every model.")
+
     # sliding window arguments
     parser.add_argument("--use_sliding_window", action="store_true", default=False,
                         help="Enable sliding window for long texts")
@@ -95,6 +101,39 @@ def parse_args():
                              "Note: 'runtime' fields are ALWAYS removed automatically.")
     
     return parser.parse_args()
+
+
+DEEPDB_WORKLOADS = ['genome', 'financial', 'movielens', 'geneea', 'seznam', 'tpc_h', 'walmart', 'airline',
+                    'carcinogenesis', 'baseball', 'imdb', 'accidents', 'ssb', 'basketball', 'employee', 'fhnk',
+                    'consumer', 'tournament', 'credit', 'hepatitis', 'synthetic', 'job-light']
+
+
+def check_db_support(argsP):
+    """Exits with a message for the combinations --db duckdb does not support: the native-estimate baseline (--algo
+    postgres) for time (DuckDB's plans have no cost estimate), cardinality on job_full (no DuckDB sub-plans),
+    --bucketize_input (DuckDB prints its estimates as text, which the bucketizers leave unchanged) and the
+    cross-workload datasets (deepdb_augmented, PostgreSQL plans only)."""
+    if argsP.db != 'duckdb':
+        return
+    if argsP.algo == 'postgres' and not argsP.card:
+        sys.exit("--algo postgres with the time task is not available for --db duckdb: DuckDB's plans have no cost estimate")
+    if argsP.card and argsP.workload_test == 'job_full':
+        sys.exit("Cardinality on job_full is not available for --db duckdb: there are no DuckDB sub-plans for it")
+    if argsP.bucketize_input is not None:
+        sys.exit("--bucketize_input is not available for --db duckdb: DuckDB prints its estimates as text")
+    for wl in list(argsP.workloads_train) + [argsP.workload_test]:
+        if wl in DEEPDB_WORKLOADS:
+            sys.exit(f"Workload {wl} is not available for --db duckdb: its plans are PostgreSQL's (deepdb_augmented)")
+
+
+def finetuned_llm_path(argsP, task, mode):
+    """finetuned_models/<training workloads>_<task>_<mode>_<model>_llm.pt: the LLM weights an llm_finetune run saves
+    (task card / time, mode = its --llm_mode) and an llm run with --llm_pretrained loads (task = --llm_pretrained_task,
+    mode = --llm_pretrained). With --db duckdb the workloads are followed by '_duckdb', and a --pooling other than auto
+    follows the mode ('_pool-mean'), so such runs neither overwrite nor load the weights of other runs."""
+    db_tag = '_duckdb' if argsP.db == 'duckdb' else ''
+    pool_tag = f"_pool-{argsP.pooling}" if argsP.pooling != 'auto' else ''
+    return f"finetuned_models/{'-'.join(argsP.workloads_train)}{db_tag}_{task}_{mode}{pool_tag}_{argsP.model_name.replace('/','-')}_llm.pt"
 
 
 def setup_loggers(main_log_path, inf_log_path=None):
@@ -282,8 +321,8 @@ def prepare_non_llm_verbose_embeddings(argsP, trained_model, device, ds_info, da
             
             # Get roots and costs for this training file
             from evaluation.dataset_utils import df2nodes, get_costs
-            train_roots, train_js_nodes, train_idxs = df2nodes(df_train)
-            train_costs = get_costs(train_js_nodes, argsP.card)
+            train_roots, train_js_nodes, train_idxs = df2nodes(df_train, argsP.db)
+            train_costs = get_costs(train_js_nodes, argsP.card, argsP.db)
             
             # Generate embedding file path for this training file
             removed_fields = getattr(argsP, 'removed_fields', None)
@@ -320,8 +359,8 @@ def prepare_non_llm_verbose_embeddings(argsP, trained_model, device, ds_info, da
             df_test = pd.read_csv(dat_path_test)
         
         from evaluation.dataset_utils import df2nodes, get_costs
-        test_roots, test_js_nodes, test_idxs = df2nodes(df_test)
-        test_costs = get_costs(test_js_nodes, argsP.card)
+        test_roots, test_js_nodes, test_idxs = df2nodes(df_test, argsP.db)
+        test_costs = get_costs(test_js_nodes, argsP.card, argsP.db)
         
         # Generate embedding file path for test file
         removed_fields = getattr(argsP, 'removed_fields', None)
@@ -396,10 +435,10 @@ def create_dataset_for_algo(algo, ds_info, roots, costs, argsP, dat_path, query_
         )
     
     elif algo == "e2e_cost":
-        from algorithms.e2e_cost.e2e_dataset import E2E_Dataset, Encoding, Constants
+        from algorithms.e2e_cost.e2e_dataset import E2E_Dataset, Encoding, Constants, column_vocabulary_size
         encoding = Encoding(ds_info)
         if not hasattr(ds_info, 'constants'):
-            ds_info.constants = Constants(ds_info)
+            ds_info.constants = Constants(ds_info, column_vocabulary_size(roots) if argsP.db == 'duckdb' else 0)
         
         if argsP.workload_test in ["syn", "job", "job_full", "tpch", "stats"]:
             max_node = 35
@@ -461,10 +500,11 @@ def load_data(argsP, dat_path, dat_paths_train_list, dat_path_test, dat_dict, pr
                                 collate_fn=collator,
                                 shuffle=False)
     elif argsP.algo == "e2e_cost":
-        from algorithms.e2e_cost.e2e_dataset import collator, Constants
-        # Ensure constants are set
+        from algorithms.e2e_cost.e2e_dataset import collator, Constants, column_vocabulary_size
+        # Ensure constants are set (DuckDB: the column one-hot holds every split's column vocabulary)
         if not hasattr(ds_info, 'constants'):
-            ds_info.constants = Constants(ds_info)
+            all_roots = train_roots + val_roots + test_roots
+            ds_info.constants = Constants(ds_info, column_vocabulary_size(all_roots) if argsP.db == 'duckdb' else 0)
         
         # Use helper function to create datasets
         ds = create_dataset_for_algo('e2e_cost', ds_info, train_roots, train_costs, argsP, dat_path)

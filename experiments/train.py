@@ -16,6 +16,7 @@ import numpy as np
 import csv
 
 argsP = utilsTrain.parse_args()
+utilsTrain.check_db_support(argsP)
 log_dir = os.path.dirname(argsP.log_file)
 os.makedirs(log_dir, exist_ok=True)
 
@@ -64,12 +65,13 @@ if "llm" in argsP.algo:
         argsP.llm_mode,
         use_sliding_window=True,
         window_stride_ratio=0.8,
-        quantification=argsP.quantification
+        quantification=argsP.quantification,
+        pooling=argsP.pooling
     )
     device = LLM.model.device if hasattr(LLM.model, 'device') else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     LLM.to(device)
     if argsP.algo == "llm" and argsP.llm_pretrained:
-      llm_path = f"finetuned_models/{'-'.join(argsP.workloads_train)}_{argsP.llm_pretrained_task}_{argsP.llm_pretrained}_{argsP.model_name.replace('/','-')}_llm.pt"
+      llm_path = utilsTrain.finetuned_llm_path(argsP, argsP.llm_pretrained_task, argsP.llm_pretrained)
       state_dict = torch.load(llm_path, map_location=device)
       LLM.model.load_state_dict(state_dict, strict=False)
       print(f"✅  Loaded LLM weights from {llm_path}")
@@ -207,10 +209,7 @@ if argsP.algo == "llm_finetune":
 
     llm_sd = LLM.model.state_dict()
 
-    if argsP.card:
-        llm_out = os.path.join(save_dir, f"{'-'.join(argsP.workloads_train)}_card_{argsP.llm_mode}_{argsP.model_name.replace('/','-')}_llm.pt")
-    else:
-        llm_out = os.path.join(save_dir, f"{'-'.join(argsP.workloads_train)}_time_{argsP.llm_mode}_{argsP.model_name.replace('/','-')}_llm.pt")
+    llm_out = os.path.join(save_dir, os.path.basename(utilsTrain.finetuned_llm_path(argsP, 'card' if argsP.card else 'time', argsP.llm_mode)))
     torch.save(llm_sd, llm_out)
     print(f"🔖  Saved LLM weights to {llm_out}")
 else:

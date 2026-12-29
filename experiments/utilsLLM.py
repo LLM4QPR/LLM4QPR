@@ -25,6 +25,8 @@ sys.path.append('../evaluation/')
 from dataset_utils import *
 from utils import Normalizer
 from field_categories import FIELD_CATEGORIES, get_fields_to_remove
+from field_categories_duckdb import FIELD_CATEGORIES as DUCKDB_FIELD_CATEGORIES
+from field_categories_duckdb import get_fields_to_remove as duckdb_get_fields_to_remove
 #########################################
 #       Custom Dataset Class
 #########################################
@@ -81,6 +83,7 @@ class QueryPlanPredictor(nn.Module):
         window_stride_ratio: float = 0.8,
         use_sliding_window: bool = False,
         quantification: str = "4-bit",
+        pooling: str = "auto",
     ):
         """
         Initialize QueryPlanPredictor using BasePredictor functionality.
@@ -97,6 +100,7 @@ class QueryPlanPredictor(nn.Module):
             window_stride_ratio: Sliding window stride ratio (default 0.8)
             use_sliding_window: Whether to use sliding window for long texts (default False)
             quantification: Quantization type ('4-bit', '8-bit', 'None')
+            pooling: How token states become one plan vector ('auto', 'cls', 'mean', 'last'; see _pooling_mode)
         """
         super().__init__()
         
@@ -108,9 +112,12 @@ class QueryPlanPredictor(nn.Module):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.window_stride_ratio = window_stride_ratio
         self.use_sliding_window = use_sliding_window
+        if pooling not in ("auto", "cls", "mean", "last"):
+            raise ValueError(f"Unknown pooling {pooling!r}")
+        self.pooling = pooling
         
         print(f"Initializing QueryPlanPredictor with model {model_name}")
-        print(f"Mode: {mode}, enable_checkpointing: {enable_checkpointing}, window_stride_ratio: {window_stride_ratio}, use_sliding_window: {use_sliding_window}")
+        print(f"Mode: {mode}, enable_checkpointing: {enable_checkpointing}, window_stride_ratio: {window_stride_ratio}, use_sliding_window: {use_sliding_window}, pooling: {pooling}")
         
         # Initialize tokenizer
         self.tokenizer = self._load_tokenizer(model_name)
@@ -1060,9 +1067,32 @@ class QueryPlanPredictor(nn.Module):
             batch_size = last_hidden_states.shape[0]
             return last_hidden_states[torch.arange(batch_size, device=last_hidden_states.device), sequence_lengths]
     
-    def get_cls_token(self, last_hidden_states: torch.Tensor) -> torch.Tensor:
-        """For non-autoregressive models such as bert, get the cls token"""
-        return last_hidden_states[:, 0]
+    def get_cls_token(self, last_hidden_states: torch.Tensor, attention_mask: torch.Tensor = None) -> torch.Tensor:
+        """For non-autoregressive models such as bert, get the cls token: the first token that is not padding (the first
+        position when the padding is on the right)"""
+        if attention_mask is None:
+            return last_hidden_states[:, 0]
+        first = attention_mask.long().argmax(dim=1)
+        return last_hidden_states[torch.arange(last_hidden_states.shape[0], device=last_hidden_states.device), first]
+
+    def _pooling_mode(self) -> str:
+        """'cls', 'mean' or 'last': --pooling when it is not 'auto'. 'auto' uses the position a model was trained to
+        summarize a text into where it has one, otherwise the mask-weighted mean:
+        bert-base-uncased: [CLS] (trained by next-sentence prediction) -> 'cls';
+        Qwen models (Qwen3-Embedding: the final token) -> 'last';
+        all-MiniLM-L6-v2 (trained with mean pooling), ModernBERT (masked-LM only), Gemma, Llama, GPT-OSS -> 'mean'."""
+        if self.pooling != "auto":
+            return self.pooling
+        name = self.model_name.lower()
+        if "qwen" in name:
+            return "last"
+        if "minilm" in name or "modernbert" in name:
+            return "mean"
+        model_to_check = self.model.module if hasattr(self.model, 'module') else self.model
+        model_type = getattr(model_to_check.config, 'model_type', '').lower()
+        if "bert" in model_type:
+            return "cls"
+        return "mean"
 
     def _process_with_sliding_window_batch(self, texts: list[str], max_length: int) -> torch.Tensor:
         """Process texts with sliding window approach"""
@@ -1194,6 +1224,7 @@ class QueryPlanPredictor(nn.Module):
             hs = outputs.hidden_states[-1]
         elif is_qwen:
             outputs = self.model(**inputs)
+            hs = outputs.last_hidden_state
         elif is_google:
             with torch.amp.autocast('cuda', enabled=True, dtype=torch.float16):
                 outputs = self.model(**inputs, output_hidden_states=True)
@@ -1209,26 +1240,23 @@ class QueryPlanPredictor(nn.Module):
                 else:
                     hs = outputs.hidden_states[-1]
         
-        # 批量池化
-        if is_qwen:
-            embs = self.last_token_pool(outputs.last_hidden_state, inputs['attention_mask'])
-            embs = torch.nn.functional.normalize(embs, p=2, dim=1)
+        # 批量池化 (see _pooling_mode). BERT-family and Qwen vectors are L2-normalised, Gemma and Llama vectors are not,
+        # whatever the pooling.
+        mode = self._pooling_mode()
+        normalize = is_qwen or is_bert
+        if mode == "last":
+            embs = self.last_token_pool(hs, inputs['attention_mask'])
+            if normalize:
+                embs = torch.nn.functional.normalize(embs, p=2, dim=1)
             return embs
-        elif is_bert:
+        elif mode == "cls":
             embs = []
             for i in range(hs.shape[0]):
-                emb = self.get_cls_token(hs[i:i+1])
-                emb = torch.nn.functional.normalize(emb, p=2, dim=1)
+                emb = self.get_cls_token(hs[i:i+1], inputs['attention_mask'][i:i+1])
+                if normalize:
+                    emb = torch.nn.functional.normalize(emb, p=2, dim=1)
                 embs.append(emb.squeeze(0))
             return torch.stack(embs, dim=0)
-        elif is_google:
-            # For Google Gemma models, use mean pooling similar to other transformer models
-            mask = inputs["attention_mask"].unsqueeze(-1)
-            hs_masked = hs * mask
-            sum_hs = hs_masked.sum(dim=1)
-            lens = mask.sum(dim=1).clamp(min=1)
-            embs = sum_hs / lens
-            return embs
         else:
             # 批量mean pooling
             mask = inputs["attention_mask"].unsqueeze(-1)
@@ -1236,6 +1264,8 @@ class QueryPlanPredictor(nn.Module):
             sum_hs = hs_masked.sum(dim=1)
             lens = mask.sum(dim=1).clamp(min=1)
             embs = sum_hs / lens
+            if normalize:
+                embs = torch.nn.functional.normalize(embs, p=2, dim=1)
             return embs
 
     def forward(self, texts: list[str]):
@@ -1276,11 +1306,17 @@ class QueryPlanPredictor(nn.Module):
             inputs = {k: v.to(target_device) for k, v in inputs.items()}
             generated = self.model(**inputs, output_hidden_states=True)
             hs = generated.hidden_states[-1]
-            mask = inputs["attention_mask"].unsqueeze(-1)
-            hs_masked = hs * mask
-            sum_hs = hs_masked.sum(dim=1)
-            lens = mask.sum(dim=1).clamp(min=1)
-            emb = sum_hs / lens
+            mode = self._pooling_mode()
+            if mode == "last":
+                emb = self.last_token_pool(hs, inputs["attention_mask"])
+            elif mode == "cls":
+                emb = self.get_cls_token(hs, inputs["attention_mask"])
+            else:
+                mask = inputs["attention_mask"].unsqueeze(-1)
+                hs_masked = hs * mask
+                sum_hs = hs_masked.sum(dim=1)
+                lens = mask.sum(dim=1).clamp(min=1)
+                emb = sum_hs / lens
             if torch.isnan(emb).any():
                 print("Warning: NaN values found in embeddings!")
             return emb
@@ -1519,13 +1555,23 @@ def _extract_root(plan_json):
         # raise ValueError("no 'Plan' key at top level")
         return plan_obj
 
-def _find_actual_total_time(root_node):
+def _find_actual_total_time(root_node, db='postgres'):
+    if db == 'duckdb':
+        # DuckDB profile: query latency in seconds at the root, reported in ms like PostgreSQL's Actual Total Time
+        if "latency" not in root_node:
+            raise KeyError("'latency' not found in root (DuckDB)")
+        return float(root_node["latency"]) * 1000.0
     if "Actual Total Time" not in root_node:
         raise KeyError("'Actual Total Time' not found in root")
     return float(root_node["Actual Total Time"])
 
 
-def _find_actual_rows(root_node):
+def _find_actual_rows(root_node, db='postgres'):
+    if db == 'duckdb':
+        # DuckDB profile: rows returned by the (sub-)query, at the root
+        if "rows_returned" not in root_node:
+            raise KeyError("'rows_returned' not found in root (DuckDB)")
+        return float(root_node["rows_returned"])
     if "Actual Rows" not in root_node:
         raise KeyError("'Actual Rows' not found in root")
     return float(root_node["Actual Rows"])
@@ -1581,7 +1627,34 @@ def _should_truncate_for_llama70b_tpcds(predictor, argsP):
     return is_llama70b and is_tpcds
 
 
-def _clean_node(obj, fields_to_remove=None):
+# Every key a DuckDB plan may hold, from field_categories_duckdb: a node's (and the query-level wrapper's) own keys are
+# the operator's name and type, extra_info, children and the 'runtime' fields; extra_info's keys are the other
+# categories'. _clean_node removes fields by name, so a key not listed here (e.g. a profiling metric of another DuckDB
+# version) would reach the LLM text unnoticed: _check_duckdb_keys refuses the plan instead.
+_DUCKDB_NODE_KEYS = frozenset({'operator_name', 'operator_type', 'extra_info', 'children'}
+                              | set(DUCKDB_FIELD_CATEGORIES['runtime']))
+_DUCKDB_EXTRA_INFO_KEYS = frozenset(k for c, keys in DUCKDB_FIELD_CATEGORIES.items() if c != 'runtime' for k in keys
+                                    if k not in ('operator_name', 'operator_type'))
+
+
+def _check_duckdb_keys(root):
+    """Raise ValueError if a node of DuckDB plan `root` (wrapper or operator) has a key that field_categories_duckdb
+    does not classify."""
+    stack = [(root, 'plan')]
+    while stack:
+        node, where = stack.pop()
+        unknown = sorted(set(node) - _DUCKDB_NODE_KEYS)
+        ei = node.get('extra_info')
+        if isinstance(ei, dict):
+            unknown += [f'extra_info.{k}' for k in sorted(set(ei) - _DUCKDB_EXTRA_INFO_KEYS)]
+        if unknown:
+            raise ValueError(f"DuckDB plan key(s) {unknown} at {where} are not classified in field_categories_duckdb "
+                             "(plain EXPLAIN or runtime); refusing to build LLM text from them")
+        for i, child in enumerate(node.get('children') or []):
+            stack.append((child, f'{where}.children[{i}]'))
+
+
+def _clean_node(obj, fields_to_remove=None, runtime_fields=None):
     """
     Recursively clean a query plan node by removing runtime fields and optionally
     removing fields from specified categories.
@@ -1602,8 +1675,9 @@ def _clean_node(obj, fields_to_remove=None):
     if fields_to_remove is None:
         fields_to_remove = set()
     
-    # Always remove runtime category fields
-    runtime_fields = FIELD_CATEGORIES['runtime']
+    # Always remove runtime category fields (PostgreSQL's unless the caller passes DuckDB's)
+    if runtime_fields is None:
+        runtime_fields = FIELD_CATEGORIES['runtime']
     all_fields_to_remove = fields_to_remove | runtime_fields
     
     if isinstance(obj, dict):
@@ -1613,10 +1687,10 @@ def _clean_node(obj, fields_to_remove=None):
             if k in all_fields_to_remove:
                 continue
             # Recursively clean the value
-            cleaned[k] = _clean_node(v, fields_to_remove)
+            cleaned[k] = _clean_node(v, fields_to_remove, runtime_fields)
         return cleaned
     elif isinstance(obj, list):
-        return [_clean_node(item, fields_to_remove) for item in obj]
+        return [_clean_node(item, fields_to_remove, runtime_fields) for item in obj]
     else:
         return obj
 
@@ -2037,12 +2111,15 @@ def read_json_and_clean(predictor, ds_info, dat_path, argsP, all=False):
     templates = []
     
     # Parse removed_fields for ablation studies
+    db = getattr(argsP, 'db', 'postgres')
     fields_to_remove = set()
     if hasattr(argsP, 'removed_fields') and argsP.removed_fields:
         removed_categories = [cat.strip() for cat in argsP.removed_fields.split(',')]
-        fields_to_remove = get_fields_to_remove(removed_categories)
+        fields_to_remove = (duckdb_get_fields_to_remove if db == 'duckdb' else get_fields_to_remove)(removed_categories)
         if fields_to_remove:
             print(f"  Removing {len(fields_to_remove)} fields from categories: {removed_categories}")
+    # Execution-only fields, always removed (DuckDB's for DuckDB plans)
+    runtime_fields = DUCKDB_FIELD_CATEGORIES['runtime'] if db == 'duckdb' else FIELD_CATEGORIES['runtime']
     
     # Check if template column exists (only for tpch and tpcds)
     has_template = 'template' in df.columns
@@ -2077,9 +2154,11 @@ def read_json_and_clean(predictor, ds_info, dat_path, argsP, all=False):
         root = _extract_root(plan_json)
         # Use pre-bucketized root for costs/cards
         orig_root = original_roots[idx]
-        costs.append(_find_actual_total_time(orig_root))
-        cards.append(_find_actual_rows(orig_root))
-        cleaned_root = _clean_node(root, fields_to_remove)
+        costs.append(_find_actual_total_time(orig_root, db))
+        cards.append(_find_actual_rows(orig_root, db))
+        if db == 'duckdb':
+            _check_duckdb_keys(root)
+        cleaned_root = _clean_node(root, fields_to_remove, runtime_fields)
         txt = json.dumps(cleaned_root)
         
         # Log token count before truncation if needed
@@ -2237,12 +2316,17 @@ def get_embeddings(predictor, ds_info, dat_path, argsP, batch_size=1, normalize_
         if abbrevs:
             removed_fields_suffix = f"_rm-{'-'.join(abbrevs)}"
     
+    # Pooling other than auto (the default) gets its own cache
+    pooling_suffix = ""
+    if getattr(argsP, 'pooling', 'auto') != 'auto':
+        pooling_suffix = f"_pool-{argsP.pooling}"
+    
     # Determine cache directory based on whether _rm- is in the filename
     cache_dir = "embeddings"
     if "_rm-" in removed_fields_suffix:
         cache_dir = "embeddings_rm"
     
-    cache_file = f"embeddings_{argsP.model_name}_bucketize-{argsP.bucketize_input}_quant-{argsP.quantification}_pretrained-{argsP.llm_pretrained}_pretrainedTask-{argsP.llm_pretrained_task}{target_suffix}{seed_suffix}{removed_fields_suffix}_{dat_path}".replace("json", "csv") 
+    cache_file = f"embeddings_{argsP.model_name}_bucketize-{argsP.bucketize_input}_quant-{argsP.quantification}_pretrained-{argsP.llm_pretrained}_pretrainedTask-{argsP.llm_pretrained_task}{target_suffix}{seed_suffix}{removed_fields_suffix}{pooling_suffix}_{dat_path}".replace("json", "csv") 
     cache_file = cache_file.replace("/","-")
     cache_path = os.path.join(cache_dir, cache_file)
     

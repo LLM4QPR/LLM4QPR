@@ -10,21 +10,30 @@ ALGO=${6:-aimai}
 # optional: task (default card)
 TASK=${7:-card}
 
+# Database system of the plans: DB_ENGINE=postgres (default) | duckdb: plans from ../queryPlans/<workload>/duckdb/,
+# and result and log names carry duckdb instead of postgres. DuckDB's plans print no cost estimate, so ALGO=postgres
+# (the native estimate) runs for card only.
+DB_ENGINE=${DB_ENGINE:-postgres}
+if [[ "$DB_ENGINE" != "postgres" && "$DB_ENGINE" != "duckdb" ]]; then
+  echo "Unknown DB_ENGINE: $DB_ENGINE. Supported: postgres, duckdb"
+  exit 1
+fi
+
 # 2) build the parallel array of dat_paths:
 DAT_PATHS=()
 for wl in "${TRAIN_WLS[@]}"; do
   if [[ "$wl" == "syn" || "$wl" == "job" || "$wl" == "job_full" ]]; then
-    DAT_PATHS+=( "../queryPlans/imdb/postgres/" )
+    DAT_PATHS+=( "../queryPlans/imdb/${DB_ENGINE}/" )
   else
-    DAT_PATHS+=( "../queryPlans/$wl/postgres/" )
+    DAT_PATHS+=( "../queryPlans/$wl/${DB_ENGINE}/" )
   fi
 done
 
 # one test path
 if [[ "$WORKLOAD_TEST" == "syn" || "$WORKLOAD_TEST" == "job" || "$WORKLOAD_TEST" == "job_full" ]]; then
-  DAT_PATH_TEST="../queryPlans/imdb/postgres/"
+  DAT_PATH_TEST="../queryPlans/imdb/${DB_ENGINE}/"
 else
-  DAT_PATH_TEST="../queryPlans/$WORKLOAD_TEST/postgres/"
+  DAT_PATH_TEST="../queryPlans/$WORKLOAD_TEST/${DB_ENGINE}/"
 fi
 
 
@@ -77,7 +86,7 @@ if [[ "$VERBOSE_INFO" == "true" || "$VERBOSE_INFO" == "True" ]]; then
 fi
 
 # Set up file names
-base_name="${TASK}_${ALGO}_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_seed${SEED}"
+base_name="${TASK}_${ALGO}_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_seed${SEED}"
 if [[ "$ALGO" == "aimai" ]]; then
     base_name="${base_name}_f${AIME_FEATURES}"
 fi
@@ -88,7 +97,7 @@ if [[ "$TASK" == "card" ]]; then
                                     --output_dir_qerror results/results_Train_"${TRAIN_WLS[*]}"_Test_"$WORKLOAD_TEST"_ours/${base_name}.csv \
                                     --output_dir_abs results/results_Train_"${TRAIN_WLS[*]}"_Test_"$WORKLOAD_TEST"_ours/${base_name}_abs.txt \
                                     --log_file logs/logs_Train_"${TRAIN_WLS[*]}"_Test_"$WORKLOAD_TEST"_ours/${base_name}.log \
-                                    --db postgres \
+                                    --db ${DB_ENGINE} \
                                     --workloads_train "${TRAIN_WLS[@]}" \
                                     --workload_test ${WORKLOAD_TEST} \
                                     --algo ${ALGO} \
@@ -104,7 +113,7 @@ else
                                     --output_dir_qerror results/results_Train_"${TRAIN_WLS[*]}"_Test_"$WORKLOAD_TEST"_ours/${base_name}.csv \
                                     --output_dir_abs results/results_Train_"${TRAIN_WLS[*]}"_Test_"$WORKLOAD_TEST"_ours/${base_name}_abs.txt \
                                     --log_file logs/logs_Train_"${TRAIN_WLS[*]}"_Test_"$WORKLOAD_TEST"_ours/${base_name}.log \
-                                    --db postgres \
+                                    --db ${DB_ENGINE} \
                                     --workloads_train "${TRAIN_WLS[@]}" \
                                     --workload_test ${WORKLOAD_TEST} \
                                     --algo ${ALGO} \

@@ -7,10 +7,11 @@ All results in the paper were produced on Ubuntu 22.04 with CUDA-enabled NVIDIA 
 
 ## 📊 Dataset Structure
 
-All experiments (baseline comparison, model size comparison, training ratio analysis) use four datasets: **TPC-H**, **TPC-DS**, **IMDB**, and **STATS**.
+All experiments (baseline comparison, model size comparison, training ratio analysis) use four datasets: **TPC-H**, **TPC-DS**, **IMDB**, and **STATS**. They run on **PostgreSQL**'s query plans and, optionally, on **DuckDB**'s.
 
 ### Required Data Files
-- **`queryPlans/`** (~1.69 GB) - Query plans of TPC-H, TPC-DS, IMDB, and STATS
+- **`queryPlans/`** (~1.69 GB) - PostgreSQL query plans of TPC-H, TPC-DS, IMDB, and STATS
+- **`queryPlans/<dataset>/duckdb/`** (~0.93 GB) - DuckDB query plans of the same datasets (needed only for the DuckDB experiments)
 
 **Download**: See [queryPlans/README.md](queryPlans/README.md) for download instructions.
 
@@ -26,6 +27,8 @@ If you want to reproduce the query plans in **`queryPlans/`** from scratch, you'
   - **TPC-H & TPC-DS**: Generated using official TPC toolkits (https://www.tpc.org/)
   - **IMDB**: Downloaded from [Learning-based-cost-estimator](https://github.com/greatji/Learning-based-cost-estimator?tab=readme-ov-file)
   - **STATS**: Downloaded from [End-to-End-CardEst-Benchmark](https://github.com/wuziniu/End-to-End-CardEst-Benchmark/tree/master/datasets/stats_simplified)
+
+The DuckDB plans are DuckDB 1.4.4's JSON query profiles (`PRAGMA enable_profiling = 'json'`) on DuckDB databases that hold the same data. Each profile carries its SQL query in `query_name`.
 
 ---
 
@@ -137,7 +140,8 @@ export HF_TOKEN="your_hf_token_here"
 
 # 4. Build & run Docker OR run manual setup script
 
-# 5. Run experiments
+# 5. Run experiments (the scripts run from experiments/)
+cd experiments
 
 # For pretrained LLM experiments:
 bash experiment_scripts/run_different_llms.sh
@@ -155,6 +159,33 @@ After running experiments, you'll find:
 - **`experiments/results/`** — error distribution CSVs  
 - **`experiments/logs/`** — training & inference logs  
 - **`experiments/embeddings/`** — saved query plan embeddings  
+
+---
+
+## 🗄️ DuckDB
+
+The experiment scripts also run on the DuckDB plans. Download and set them up as described in [queryPlans/README.md](queryPlans/README.md) (including `bash queryPlans/setup_duckdb.sh`), then set `DB_ENGINE=duckdb`:
+
+```bash
+cd experiments
+DB_ENGINE=duckdb bash experiment_scripts/run_different_llms.sh
+DB_ENGINE=duckdb bash experiment_scripts/run_baseline_comparison.sh
+```
+
+`train.py` takes `--db duckdb`. Result and log names carry `duckdb` instead of `postgres`, and finetuned-model names carry `_duckdb` after the training workloads. Not available with DuckDB: the native-estimate baseline (`postgres`) for cost, since DuckDB's plans print no cost estimate; cardinality on `job_full`; `BUCKETIZE_INPUT`; and the cross-workload datasets (`deepdb_augmented/`), which have PostgreSQL plans only.
+
+---
+
+## 🧮 Pooling
+
+An LLM returns one vector per token of a plan, and pooling combines them into one plan vector. By default (`auto`), BERT pools at `[CLS]`, the Qwen models (Qwen3-Embedding, Qwen3) at the last token, and the other models (SentenceBert, ModernBERT, Gemma, Llama, GPT-OSS) by the mean of their tokens. Set `POOLING` to `cls`, `mean` or `last` to use one pooling for every model:
+
+```bash
+cd experiments
+POOLING=mean bash experiment_scripts/run_different_llms.sh
+```
+
+`train.py` takes the same choice as `--pooling`. The names of results, logs, embeddings and finetuned models of a pooling other than `auto` carry `_pool-<pooling>`. Earlier versions of this code pooled SentenceBert and ModernBERT at `[CLS]`: delete their embeddings (`experiments/embeddings/`) and finetuned models (`experiments/finetuned_models/`) from such runs before running them again.
 
 ---
 

@@ -123,8 +123,10 @@ def encode_condition(conditions, ds_info, encoding):
 
 
 class Constants:
-    def __init__(self, ds_info):
-        self.column_total_num = len(ds_info.columns) + 5
+    # min_column_total (DuckDB): the column one-hot grows to hold the plans' column vocabulary (column_vocabulary_size),
+    # which DuckDB's table-qualified join keys can make larger than len(columns) + 5.
+    def __init__(self, ds_info, min_column_total=0):
+        self.column_total_num = max(len(ds_info.columns) + 5, min_column_total)
         self.extra_info_num = max(len(ds_info.columns), len(ds_info.tables), len(ds_info.indexes)) + 5
         self.operator_len = len(ds_info.nodeTypes) + 5
         self.condition_max_num = ds_info.max_filters + 5
@@ -132,6 +134,31 @@ class Constants:
         self.compare_ops_total_num = 15
         self.condition_op_dim = self.bool_ops_total_num + \
             self.compare_ops_total_num + self.column_total_num + 1 #0 # +1000 (sample)
+
+
+def column_vocabulary_size(roots):
+    """Size of the column vocabulary (Encoding.col2idx, 'NA' included) that encoding the plans `roots` builds: the
+    columns of every condition encode_node reads (a join node's filters and join, another node's filters; none for
+    Materialize / BitmapAnd / Result)."""
+    cols = {'NA'}
+    for root in roots:
+        toVisit = [root]
+        while toVisit:
+            node = toVisit.pop()
+            toVisit.extend(node.children)
+            operator = node.nodeType
+            if operator in ('Materialize', 'BitmapAnd', 'Result'):
+                continue
+            conds = node.filters + [node.join] if operator in ('Hash Join', 'Merge Join', 'Nested Loop') else node.filters
+            for c in conds:
+                if c is None or c == 'NA':
+                    continue
+                if isinstance(c, str):
+                    l, _, r = c.split(' ')
+                    cols.update((l, r))
+                else:
+                    cols.add(c[0])
+    return len(cols)
 
 
 ## to add max_condition_num

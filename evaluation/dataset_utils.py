@@ -7,7 +7,8 @@ import time
 import sys
 sys.path.append('../evaluation/')
 
-from feature_extractor import traversePlan, DatasetInfo, extractNode
+from feature_extractor import traversePlan, traversePlanDuckDB, DatasetInfo, extractNode
+from utils import Normalizer
 
 def save_error_cdf(errors, save_path, error_type='Qerror'):
     errors = np.array(errors)
@@ -53,8 +54,18 @@ def get_col_min_max(minmax_df):
             col_min_max[name] = [mi, ma]
     return col_min_max
 
-def get_costs(js_nodes, card=False): 
+def get_costs(js_nodes, card=False, db='postgres'): 
     costs = []
+    if db == 'duckdb':
+        # DuckDB profiles hold the labels in the query-level wrapper: latency (seconds) x 1000 = ms, PostgreSQL's
+        # unit (time), or rows_returned (card)
+        key = 'rows_returned' if card else 'latency'
+        for js_node in js_nodes:
+            if key not in js_node:
+                print(f"DuckDB profile without '{key}': {sorted(js_node)[:12]}")
+                exit(1)
+            costs.append(float(js_node[key]) if card else float(js_node[key]) * 1000.0)
+        return costs
     if not card:
         for js_node in js_nodes:
             if "Execution Time" in js_node:
@@ -96,7 +107,7 @@ def get_index(df):
                     
     return list(set(idx_list))
 
-def df2nodes(df):
+def df2nodes(df, db='postgres'):
     t0 = time.time()
     idxs = []
     roots = []
@@ -113,15 +124,16 @@ def df2nodes(df):
             continue
         js_node = json.loads(js_str)
         js_nodes.append(js_node)
-        root = traversePlan(js_node)
+        root = traversePlanDuckDB(js_node) if db == 'duckdb' else traversePlan(js_node)
         roots.append(root)
         idxs.append(idx)
     # print(f"roots: {roots}")
     # print(f"idxs: {idxs}")
     # print(f"js_nodes: {js_nodes}")
     #print('length: ', len(idxs), ', Time: ',  time.time()-t0)
-    print(f"Number of aliases 'None': {extractNode.none_counter}")
-    print(f"Number of aliases '<temporary>': {extractNode.temporary_counter}")
+    if db != 'duckdb':   # PostgreSQL's alias counters (unset when only DuckDB plans were read)
+        print(f"Number of aliases 'None': {extractNode.none_counter}")
+        print(f"Number of aliases '<temporary>': {extractNode.temporary_counter}")
     return roots, js_nodes, idxs
 
 def get_imdb(dat_path):
@@ -176,6 +188,19 @@ def get_imdb(dat_path):
 
 from sklearn.model_selection import train_test_split
 
+def include_labels_in_range(ds_info, labels, card):
+    """DuckDB: widen the label normaliser of the task (card_norm or cost_norm) to hold the labels. PostgreSQL's
+    ranges span every node's Actual Rows / Actual Total Time, the root's (the label) included; the DuckDB parser
+    reads no execution values, so without this the cost range would be empty and labels above the largest estimate
+    would be clipped."""
+    lo, hi = float(min(labels)), float(max(labels))
+    if card:
+        ds_info.min_card, ds_info.max_card = min(ds_info.min_card, lo), max(ds_info.max_card, hi)
+        ds_info.card_norm = Normalizer(np.log(float(ds_info.min_card) + 0.001), np.log(float(ds_info.max_card) + 0.001))
+    else:
+        ds_info.min_cost, ds_info.max_cost = min(ds_info.min_cost, lo), max(ds_info.max_cost, hi)
+        ds_info.cost_norm = Normalizer(np.log(float(ds_info.min_cost) + 0.001), np.log(float(ds_info.max_cost) + 0.001))
+
 # Original function
 def get_new(args1, dat_path, dat_path_train_list, dat_path_test):
 
@@ -197,12 +222,13 @@ def get_new(args1, dat_path, dat_path_train_list, dat_path_test):
 
 
     ########## step 2: collect the metrics #########
-    roots, js_nodes, idxs = df2nodes(df)
+    db = getattr(args1, 'db', 'postgres')
+    roots, js_nodes, idxs = df2nodes(df, db)
 
     ########################################################################
 
     index_list = get_index(df)
-    costs = get_costs(js_nodes, args1.card)
+    costs = get_costs(js_nodes, args1.card, db)
 
     minmax = pd.read_csv(dat_path + 'col_min_max.csv')
     col_min_max = get_col_min_max(minmax)
@@ -211,6 +237,8 @@ def get_new(args1, dat_path, dat_path_train_list, dat_path_test):
     ds_info = DatasetInfo({})
     ds_info.construct_from_plans(roots)
     ds_info.get_columns(col_min_max)
+    if db == 'duckdb':
+        include_labels_in_range(ds_info, costs, args1.card)
 
     if len(dat_path_train_list)==1 and dat_path_train_list[0]==dat_path_test:
         # Split by queries 

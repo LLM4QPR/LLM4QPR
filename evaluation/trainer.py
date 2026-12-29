@@ -869,7 +869,7 @@ def train_and_test_bao(train_roots, train_costs, test_roots, test_costs, args, d
                     else:
                         df_train = pd.read_csv(dat_path_train)
 
-                    train_roots_file, _, _ = df2nodes(df_train)
+                    train_roots_file, _, _ = df2nodes(df_train, getattr(args, 'db', 'postgres'))
                     train_embeddings = generate_embeddings_for_roots(
                         train_roots_file,
                         f"train file {os.path.basename(dat_path_train)}"
@@ -894,7 +894,7 @@ def train_and_test_bao(train_roots, train_costs, test_roots, test_costs, args, d
             else:
                 df_test = pd.read_csv(plan_file_path)
 
-            test_roots_full, _, _ = df2nodes(df_test)
+            test_roots_full, _, _ = df2nodes(df_test, getattr(args, 'db', 'postgres'))
 
             removed_fields = getattr(args, 'removed_fields', None)
             embedding_file_path = get_embedding_file_path('bao', plan_file_path, workloads_train, workload_test, seed, removed_fields)
@@ -1008,6 +1008,10 @@ def train_and_test_postgres(train_roots, train_costs, test_roots, test_costs, ar
     pg = PostgresEstimator()
     if args.card:
         preds = pg.predict_card(test_roots)
+        if getattr(args, 'db', 'postgres') == 'duckdb':
+            # DuckDB prints an Estimated Cardinality of 0 for some plans; PostgreSQL's planner never estimates below
+            # one row, and a 0 would give an infinite Q-error
+            preds = [max(p, 1.0) for p in preds]
         true_vals = test_costs
         label_name = "cardinality"
     else:

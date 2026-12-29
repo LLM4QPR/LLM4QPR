@@ -8,11 +8,45 @@ model_name=$5
 model_name1=$6
 SEED=$7
 
+# Database system of the plans: DB_ENGINE=postgres (default) | duckdb: plans from ../queryPlans/<workload>/duckdb/,
+# result and log names carry duckdb instead of postgres, and finetuned-model names carry _duckdb after the training
+# workloads. The cross-workload databases and the synthetic / job-light workloads (deepdb_augmented) have PostgreSQL
+# plans only.
+DB_ENGINE=${DB_ENGINE:-postgres}
+if [[ "$DB_ENGINE" != "postgres" && "$DB_ENGINE" != "duckdb" ]]; then
+  echo "Unknown DB_ENGINE: $DB_ENGINE. Supported: postgres, duckdb"
+  exit 1
+fi
+DB_TAG=""
+if [[ "$DB_ENGINE" != "postgres" ]]; then
+  DB_TAG="_${DB_ENGINE}"
+  for wl in "${TRAIN_WLS[@]}" "$WORKLOAD_TEST"; do
+    case "$wl" in
+      genome|financial|movielens|geneea|seznam|tpc_h|walmart|airline|carcinogenesis|baseball|imdb|accidents|ssb|basketball|employee|fhnk|consumer|tournament|credit|hepatitis|synthetic|job-light)
+        echo "Workload $wl is not available with DB_ENGINE=$DB_ENGINE (PostgreSQL plans only)"
+        exit 1
+        ;;
+    esac
+  done
+fi
+
+# Pooling of the LLM's token states into one plan vector: POOLING=auto (default) | cls | mean | last (train.py
+# --pooling). Names of runs with a pooling other than auto carry _pool-<pooling>.
+POOLING=${POOLING:-auto}
+case "$POOLING" in
+  auto|cls|mean|last) ;;
+  *) echo "Unknown POOLING: $POOLING. Supported: auto, cls, mean, last"; exit 1 ;;
+esac
+POOLING_SUFFIX=""
+if [[ "$POOLING" != "auto" ]]; then
+  POOLING_SUFFIX="_pool-${POOLING}"
+fi
+
 # 2) build the parallel array of dat_paths:
 DAT_PATHS=()
 for wl in "${TRAIN_WLS[@]}"; do
   if [[ "$wl" == "syn" || "$wl" == "job" || "$wl" == "job_full" ]]; then
-    DAT_PATHS+=( "../queryPlans/imdb/postgres/" )
+    DAT_PATHS+=( "../queryPlans/imdb/${DB_ENGINE}/" )
   elif [[ "$wl" == "genome" || "$wl" == "financial" || "$wl" == "movielens" || \
           "$wl" == "geneea" || "$wl" == "seznam" || "$wl" == "tpc_h" || \
           "$wl" == "walmart" || "$wl" == "airline" || "$wl" == "carcinogenesis" || \
@@ -22,13 +56,13 @@ for wl in "${TRAIN_WLS[@]}"; do
           "$wl" == "credit" || "$wl" == "hepatitis" ]]; then
     DAT_PATHS+=( "../deepdb_augmented/$wl/" )
   else
-    DAT_PATHS+=( "../queryPlans/$wl/postgres/" )
+    DAT_PATHS+=( "../queryPlans/$wl/${DB_ENGINE}/" )
   fi
 done
 
 # one test path
 if [[ "$WORKLOAD_TEST" == "syn" || "$WORKLOAD_TEST" == "job" || "$WORKLOAD_TEST" == "job_full" ]]; then
-  DAT_PATH_TEST="../queryPlans/imdb/postgres/"
+  DAT_PATH_TEST="../queryPlans/imdb/${DB_ENGINE}/"
 elif [[ "$WORKLOAD_TEST" == "synthetic" || "$WORKLOAD_TEST" == "job-light" ]]; then
   DAT_PATH_TEST="../deepdb_augmented/imdb/"
 elif [[ "$WORKLOAD_TEST" == "genome" || "$WORKLOAD_TEST" == "financial" || "$WORKLOAD_TEST" == "movielens" || \
@@ -40,7 +74,7 @@ elif [[ "$WORKLOAD_TEST" == "genome" || "$WORKLOAD_TEST" == "financial" || "$WOR
         "$WORKLOAD_TEST" == "credit" || "$WORKLOAD_TEST" == "hepatitis" ]]; then
   DAT_PATH_TEST="../deepdb_augmented/$WORKLOAD_TEST/"
 else
-  DAT_PATH_TEST="../queryPlans/$WORKLOAD_TEST/postgres/"
+  DAT_PATH_TEST="../queryPlans/$WORKLOAD_TEST/${DB_ENGINE}/"
 fi
 
 TRAIN_WLS_HYPHEN="${TRAIN_WLS[0]}"
@@ -137,10 +171,11 @@ if [ "$finetune" == "False" ]; then
   setup_args_and_suffixes
   
   python train.py --dat_paths_train "${DAT_PATHS[@]}" --dat_path_test $DAT_PATH_TEST \
-                                      --output_dir_qerror ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-None_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}.csv \
-                                      --output_dir_abs ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-None_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}_abs.txt \
-                                      --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-None_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}.log \
-                                      --db postgres \
+                                      --output_dir_qerror ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-None_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}.csv \
+                                      --output_dir_abs ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-None_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}_abs.txt \
+                                      --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-None_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}.log \
+                                      --db ${DB_ENGINE} \
+                                      --pooling ${POOLING} \
                                       --workloads_train "${TRAIN_WLS[@]}" \
                                       --workload_test ${WORKLOAD_TEST} \
                                       --algo ${algo} \
@@ -174,7 +209,7 @@ if [ "$finetune" == "True" ]; then
   # Helper function to check if finetuned model exists
   check_model_exists() {
     local mode=$1
-    local model_file="finetuned_models/${TRAIN_WLS_HYPHEN}_time_${mode}_${model_name1}_llm.pt"
+    local model_file="finetuned_models/${TRAIN_WLS_HYPHEN}${DB_TAG}_time_${mode}${POOLING_SUFFIX}_${model_name1}_llm.pt"
     if [ -f "$model_file" ]; then
       echo "✅  Finetuned model already exists: $model_file"
       echo "    Skipping finetuning step for mode: $mode"
@@ -196,8 +231,9 @@ if [ "$finetune" == "True" ]; then
       setup_args_and_suffixes
       
       python train.py --dat_paths_train "${DAT_PATHS[@]}" --dat_path_test $DAT_PATH_TEST \
-                                          --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_last_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${REMOVED_FIELDS_SUFFIX}.log \
-                                          --db postgres \
+                                          --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_last_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}.log \
+                                          --db ${DB_ENGINE} \
+                                          --pooling ${POOLING} \
                                           --workloads_train "${TRAIN_WLS[@]}" \
                                           --workload_test ${WORKLOAD_TEST} \
                                           --algo ${algo} \
@@ -227,8 +263,9 @@ if [ "$finetune" == "True" ]; then
       setup_args_and_suffixes
       
       python train.py --dat_paths_train "${DAT_PATHS[@]}" --dat_path_test $DAT_PATH_TEST \
-                                          --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_lora_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${REMOVED_FIELDS_SUFFIX}.log \
-                                          --db postgres \
+                                          --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_lora_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}.log \
+                                          --db ${DB_ENGINE} \
+                                          --pooling ${POOLING} \
                                           --workloads_train "${TRAIN_WLS[@]}" \
                                           --workload_test ${WORKLOAD_TEST} \
                                           --algo ${algo} \
@@ -260,10 +297,11 @@ if [ "$finetune" == "True" ]; then
     setup_args_and_suffixes
     
     python train.py --dat_paths_train "${DAT_PATHS[@]}" --dat_path_test $DAT_PATH_TEST \
-                                        --output_dir_qerror ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}.csv \
-                                        --output_dir_abs ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}_abs.txt \
-                                        --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}.log \
-                                        --db postgres \
+                                        --output_dir_qerror ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}.csv \
+                                        --output_dir_abs ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}_abs.txt \
+                                        --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}.log \
+                                        --db ${DB_ENGINE} \
+                                        --pooling ${POOLING} \
                                         --workloads_train "${TRAIN_WLS[@]}" \
                                         --workload_test ${WORKLOAD_TEST} \
                                         --algo ${algo} \
@@ -293,10 +331,11 @@ if [ "$finetune" == "True" ]; then
     setup_args_and_suffixes
     
     python train.py --dat_paths_train "${DAT_PATHS[@]}" --dat_path_test $DAT_PATH_TEST \
-                                        --output_dir_qerror ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}.csv \
-                                        --output_dir_abs ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}_abs.txt \
-                                        --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_postgres_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}_seed${SEED}.log \
-                                        --db postgres \
+                                        --output_dir_qerror ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}.csv \
+                                        --output_dir_abs ${RESULTS_DIR}/results_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}_abs.txt \
+                                        --log_file ${LOGS_DIR}/logs_Train_"${TRAIN_WLS_HYPHEN}"_Test_"$WORKLOAD_TEST"_ours/time_${algo}_pretrained-${llm_pretrained}_${train_ratio}_cdf_${DB_ENGINE}_${lr}_b${batch_size}_h${hid_units}_${model_name1}_emb${embed_size}${BUCKETIZE_SUFFIX}${QUANTIFICATION_SUFFIX}${DOWNSTREAM_SUFFIX}${REMOVED_FIELDS_SUFFIX}${POOLING_SUFFIX}_seed${SEED}.log \
+                                        --db ${DB_ENGINE} \
+                                        --pooling ${POOLING} \
                                         --workloads_train "${TRAIN_WLS[@]}" \
                                         --workload_test ${WORKLOAD_TEST} \
                                         --algo ${algo} \
