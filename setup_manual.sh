@@ -19,7 +19,8 @@ python -m pip install torch==2.7.0 torchvision==0.22.0 torchaudio==2.7.0 \
 python -m pip install huggingface_hub wheel alive_progress seaborn
 python -m pip install transformers==4.55.2
 python -m pip install bitsandbytes==0.46.0
-python -m pip install pandas
+# pandas 2: QueryFormer's histogram loading fails with pandas 3
+python -m pip install pandas==2.2.3
 python -m pip install scikit-learn einops numpy pyparsing
 python -m pip install peft==0.15.2
 
